@@ -1,0 +1,88 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+
+    steps:
+      - name: Install dependencies
+        run: |
+          pacman -Syu --noconfirm
+          pacman -S --needed --noconfirm \
+            git meson cmake pkg-config libgusb nss pixman libgudev openssl \
+            glib2-devel gobject-introspection gtk-doc systemd-libs github-cli
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Prepare build user
+        run: |
+          useradd -m builder || true
+          echo 'builder ALL=(ALL) NOPASSWD: ALL' >> /etc/sudoers
+          chown -R builder:builder "$GITHUB_WORKSPACE"
+
+      - name: Set version from tag
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          PKGVER="${VER//-/.}"
+          sed -i "s/^pkgver=.*/pkgver=${PKGVER}/" PKGBUILD
+          sed -i "s|^_tag=.*|_tag=${TAG}|" PKGBUILD
+          echo "TAG=${TAG}" >> "$GITHUB_ENV"
+          echo "PKGVER=${PKGVER}" >> "$GITHUB_ENV"
+          grep -nE "^pkgver=|^_tag=" PKGBUILD
+
+      - name: Build Arch package
+        shell: bash
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          sudo -u builder env HOME=/home/builder makepkg -sf --noconfirm
+          ls -lh ./*.pkg.tar.*
+
+      - name: Publish GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          TAG="${GITHUB_REF_NAME}"
+          NOTES_FILE="$(mktemp)"
+          cat > "$NOTES_FILE" <<EOF
+          libfprint Goodix 538d (27c6:538d, goodixtls53xd) SIGFM build for Arch Linux.
+
+          Built from tag \`${TAG}\` (${GITHUB_SHA}).
+
+          ## Install
+          \`\`\`bash
+          sudo pacman -U ./libfprint-goodix-538d-*.pkg.tar.zst
+          sudo systemctl restart fprintd
+          fprintd-list \$USER
+          \`\`\`
+
+          ## Notes
+          - Replaces stock \`libfprint\` (conflicts/provides \`libfprint\`).
+          - After install, enroll with \`omarchy setup security fingerprint --terminal\` (Omarchy) or \`fprintd-enroll\`.
+          - If enrollment fails with \`Invalid device PSK\`, the sensor needs a one-time init via goodix-fp-dump (\`run_538d.py\`).
+          EOF
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" ./*.pkg.tar.* --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" ./*.pkg.tar.* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$TAG" \
+              --notes-file "$NOTES_FILE"
+          fi
